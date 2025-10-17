@@ -1,12 +1,14 @@
 package location
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"modem-service/internal/mm"
 	"os/exec"
 	"time"
 
-	"github.com/rescoot/go-mmcli"
+	"github.com/godbus/dbus/v5"
 	"github.com/stratoberry/go-gpsd"
 )
 
@@ -14,7 +16,9 @@ const (
 	GPSUpdateInterval = 1 * time.Second
 	GPSTimeout        = 10 * time.Minute
 	MaxGPSRetries     = 10
-	GPSRetryInterval  = 5 * time.Second
+	GPSRetryInterval  = 10 * time.Second
+	GPSConfigTimeout  = 30 * time.Second
+	MaxConfigRetries  = 3
 )
 
 type Config struct {
@@ -34,148 +38,192 @@ type Location struct {
 }
 
 type Service struct {
-	ModemID     string
-	Config      Config
-	LastFix     time.Time
-	CurrentLoc  Location
-	Enabled     bool
-	Logger      *log.Logger
-	GpsdConn    *gpsd.Session
-	GpsdServer  string
-	Done        chan bool
-	HasValidFix bool
+	ModemPath               dbus.ObjectPath
+	MMClient                *mm.Client
+	Config                  Config
+	LastFix                 time.Time
+	CurrentLoc              Location
+	Enabled                 bool
+	Logger                  *log.Logger
+	GpsdConn                *gpsd.Session
+	GpsdServer              string
+	Done                    chan bool
+	HasValidFix             bool
+	FixMode                 string  // "none", "2d", "3d"
+	Quality                 float64 // DOP value
+	GpsdConnected           bool
+	State                   string // "off", "searching", "fix-established", "error"
+	Filter                  *GPSFilter
+	LastRawReportedLocation Location
 }
 
-func NewService(logger *log.Logger, gpsdServer string) *Service {
+func NewService(logger *log.Logger, gpsdServer string, mmClient *mm.Client, suplServer string) *Service {
+	filter := NewGPSFilter(nil)
+
+	if suplServer == "" {
+		suplServer = "supl.google.com:7275"
+	}
+
 	return &Service{
 		Config: Config{
-			SuplServer:     "supl.google.com:7275",
+			SuplServer:     suplServer,
 			RefreshRate:    GPSUpdateInterval,
 			AccuracyThresh: 50.0,
 			AntennaVoltage: 3.05,
 		},
+		MMClient:    mmClient,
 		Logger:      logger,
 		GpsdServer:  gpsdServer,
 		Done:        make(chan bool),
 		HasValidFix: false,
+		State:       "off",
+		Filter:      filter,
 	}
 }
 
-func (s *Service) EnableGPS(modemID string) error {
-	s.ModemID = modemID
+func (s *Service) EnableGPS(modemPath dbus.ObjectPath) error {
+	s.ModemPath = modemPath
+	s.Enabled = true
 
-	for attempt := range MaxGPSRetries {
-		if err := s.configureGPS(); err != nil {
-			s.Logger.Printf("GPS configuration attempt %d failed: %v", attempt+1, err)
+	go func() {
+		attempt := 0
+		for {
+			if !s.Enabled {
+				return
+			}
+
+			if s.GpsdConn == nil {
+				s.Logger.Printf("GPS not configured or gpsd connection lost, attempting configuration (attempt %d)", attempt+1)
+
+				if err := s.configureGPS(); err != nil {
+					s.Logger.Printf("GPS configuration attempt %d failed: %v", attempt+1, err)
+					time.Sleep(GPSRetryInterval)
+					attempt++
+					continue
+				}
+
+				if err := s.connectToGPSD(); err != nil {
+					s.Logger.Printf("Failed to connect to gpsd: %v", err)
+					time.Sleep(GPSRetryInterval)
+					attempt++
+					continue
+				}
+
+				s.Logger.Printf("Successfully connected to gpsd")
+				attempt = 0
+			}
+
+			if s.HasValidFix && time.Since(s.LastFix) > GPSTimeout {
+				s.Logger.Printf("No GPS updates received for %v, reconnecting", GPSTimeout)
+				if s.GpsdConn != nil {
+					s.GpsdConn.Close()
+					s.GpsdConn = nil
+				}
+				continue
+			}
+
 			time.Sleep(GPSRetryInterval)
-			continue
 		}
+	}()
 
-		if err := s.connectToGPSD(); err != nil {
-			s.Logger.Printf("Failed to connect to gpsd: %v", err)
-			time.Sleep(GPSRetryInterval)
-			continue
-		}
-		s.Enabled = true
-		return nil
-	}
-
-	return fmt.Errorf("failed to configure GPS after %d attempts", MaxGPSRetries)
+	return nil
 }
 
 func (s *Service) configureGPS() error {
-	sourcesEnabled := map[string]bool{
-		"3gpp-lac-ci":   false,
-		"agps-msb":      false,
-		"gps-unmanaged": false,
-		"gps-nmea":      false,
-		"gps-raw":       false,
-		"cdma-bs":       false,
-		"agps-msa":      false,
-	}
+	// Use timeout context for the entire configuration process
+	ctx, cancel := context.WithTimeout(context.Background(), GPSConfigTimeout)
+	defer cancel()
 
-	status, err := mmcli.GetLocationStatus(s.ModemID)
+	return s.configureGPSWithRetries(ctx)
+}
+
+func (s *Service) configureGPSWithRetries(ctx context.Context) error {
+	var lastErr error
+	for attempt := 0; attempt < MaxConfigRetries; attempt++ {
+		if err := s.doGPSConfiguration(ctx); err != nil {
+			lastErr = err
+			s.Logger.Printf("GPS configuration attempt %d/%d failed: %v", attempt+1, MaxConfigRetries, err)
+			if attempt < MaxConfigRetries-1 {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(2 * time.Second):
+					// Brief pause before retry
+				}
+			}
+			continue
+		}
+		s.Logger.Printf("GPS configuration successful on attempt %d", attempt+1)
+		return nil
+	}
+	return fmt.Errorf("GPS configuration failed after %d attempts, last error: %v", MaxConfigRetries, lastErr)
+}
+
+func (s *Service) doGPSConfiguration(ctx context.Context) error {
+	s.Logger.Printf("Configuring GPS...")
+
+	gpsRunning, err := s.MMClient.GetGPSStatus(s.ModemPath)
 	if err != nil {
-		s.Logger.Printf("Warning: Could not get current location status: %v", err)
-		// Continue anyway, we'll try to set everything
-	} else {
-		s.Logger.Printf("Current location sources status: %+v", status)
+		s.Logger.Printf("Warning: Failed to check GPS status: %v", err)
+	}
 
-		for _, enabled := range status.Enabled {
-			sourcesEnabled[enabled] = true
+	if !gpsRunning {
+		if err := s.MMClient.ConfigureGPS(s.ModemPath); err != nil {
+			s.Logger.Printf("Warning: AT command GPS configuration failed: %v", err)
 		}
 	}
 
-	currentSuplServer := ""
-	if err == nil && status != nil {
-		currentSuplServer = status.GPS.SuplServer
-		s.Logger.Printf("Current SUPL server: %s", currentSuplServer)
+	if gpsRunning {
+		if err := s.MMClient.StopGPS(s.ModemPath); err != nil {
+			s.Logger.Printf("Warning: Failed to stop GPS: %v", err)
+		}
+		time.Sleep(2 * time.Second)
 	}
 
-	if currentSuplServer != s.Config.SuplServer {
-		s.Logger.Printf("Setting SUPL server to %s", s.Config.SuplServer)
+	sources := mm.MMModemLocationSource3gppLacCi |
+		mm.MMModemLocationSourceGpsUnmanaged
 
-		allSources := []string{
-			"--location-disable-3gpp",
-			"--location-disable-agps-msb",
-			"--location-disable-gps-unmanaged",
-			"--location-disable-gps-nmea",
-			"--location-disable-gps-raw",
-			"--location-disable-cdma-bs",
-			"--location-disable-agps-msa",
-		}
-
-		args := append([]string{"-m", s.ModemID}, allSources...)
-		if err := exec.Command("mmcli", args...).Run(); err != nil {
-			s.Logger.Printf("Warning: Failed to disable all location sources: %v", err)
-		}
-
-		if err := exec.Command("mmcli", "-m", s.ModemID,
-			"--location-set-supl-server", s.Config.SuplServer).Run(); err != nil {
-			return fmt.Errorf("failed to set SUPL server: %v", err)
-		}
-	} else {
-		s.Logger.Printf("SUPL server already set correctly, skipping configuration")
+	if err := s.MMClient.SetupLocation(s.ModemPath, sources, false); err != nil {
+		return fmt.Errorf("failed to setup location sources: %v", err)
 	}
 
-	s.Logger.Printf("Ensuring 3gpp-lac-ci, agps-msb, and gps-unmanaged location sources are enabled")
-
-	if !sourcesEnabled["3gpp-lac-ci"] {
-		if err := exec.Command("mmcli", "-m", s.ModemID,
-			"--location-enable-3gpp").Run(); err != nil {
-			return fmt.Errorf("failed to enable 3GPP location services: %v", err)
-		}
-		s.Logger.Printf("Enabled 3gpp-lac-ci location source")
-	} else {
-		s.Logger.Printf("3gpp-lac-ci location source already enabled")
+	if err := s.MMClient.StartGPS(s.ModemPath, 1); err != nil {
+		s.Logger.Printf("Warning: Failed to start GPS via AT command: %v", err)
 	}
 
-	if !sourcesEnabled["agps-msb"] {
-		if err := exec.Command("mmcli", "-m", s.ModemID,
-			"--location-enable-agps-msb").Run(); err != nil {
-			return fmt.Errorf("failed to enable A-GPS: %v", err)
-		}
-		s.Logger.Printf("Enabled agps-msb location source")
-	} else {
-		s.Logger.Printf("agps-msb location source already enabled")
-	}
+	s.Logger.Printf("GPS configuration complete")
 
-	if !sourcesEnabled["gps-unmanaged"] {
-		if err := exec.Command("mmcli", "-m", s.ModemID,
-			"--location-enable-gps-unmanaged").Run(); err != nil {
-			return fmt.Errorf("failed to enable GPS unmanaged: %v", err)
-		}
-		s.Logger.Printf("Enabled gps-unmanaged location source")
-	} else {
-		s.Logger.Printf("gps-unmanaged location source already enabled")
+	s.Logger.Printf("Restarting gpsd service...")
+	restartCmd := exec.CommandContext(ctx, "systemctl", "restart", "gpsd")
+	if err := restartCmd.Run(); err != nil {
+		s.Logger.Printf("Warning: Failed to restart gpsd: %v", err)
 	}
 
 	return nil
 }
 
+// fallbackModemManagerConfig is used if AT command configuration fails
+func (s *Service) fallbackModemManagerConfig(ctx context.Context) error {
+	s.Logger.Printf("Using fallback ModemManager configuration...")
+
+	// Enable location sources (unmanaged mode for gpsd)
+	sources := mm.MMModemLocationSource3gppLacCi |
+		mm.MMModemLocationSourceGpsUnmanaged
+
+	if err := s.MMClient.SetupLocation(s.ModemPath, sources, false); err != nil {
+		return fmt.Errorf("failed to setup location sources: %v", err)
+	}
+
+	return nil
+}
+
+// Removed old mmcli-based functions - now using D-Bus directly
+
 func (s *Service) connectToGPSD() error {
 	if s.GpsdConn != nil {
-		return nil
+		s.Logger.Printf("Closing existing gpsd connection")
+		s.GpsdConn.Close()
+		s.GpsdConn = nil
 	}
 
 	s.Logger.Printf("Connecting to gpsd on %s", s.GpsdServer)
@@ -193,38 +241,72 @@ func (s *Service) connectToGPSD() error {
 		report, ok := r.(*gpsd.TPVReport)
 		if !ok {
 			s.Logger.Printf("Error: Could not cast TPV report")
+			s.State = "error"
 			return
 		}
+
+		// Update fix status
+		switch report.Mode {
+		case 0:
+			s.FixMode = "none"
+			s.State = "searching"
+		case 1:
+			s.FixMode = "none"
+			s.State = "searching"
+		case 2:
+			s.FixMode = "2d"
+			s.State = "fix-established"
+		case 3:
+			s.FixMode = "3d"
+			s.State = "fix-established"
+		}
+
+		// Update quality metrics
+		s.Quality = report.Ept // Using estimated time precision as quality metric
 
 		if report.Mode == 1 || report.Mode == 0 {
 			// 0=unknown, 1=no fix
+			s.HasValidFix = false
 			return
 		}
 
-		s.CurrentLoc.Latitude = report.Lat
-		s.CurrentLoc.Longitude = report.Lon
+		rawLocation := Location{
+			Latitude:  report.Lat,
+			Longitude: report.Lon,
+		}
 
 		if report.Alt != 0 {
-			s.CurrentLoc.Altitude = report.Alt
+			rawLocation.Altitude = report.Alt
 		}
 		if report.Speed != 0 {
-			s.CurrentLoc.Speed = report.Speed
+			rawLocation.Speed = report.Speed
 		}
 		if report.Track != 0 {
-			s.CurrentLoc.Course = report.Track
+			rawLocation.Course = report.Track
 		}
 
 		if !report.Time.IsZero() {
-			s.CurrentLoc.Timestamp = report.Time
+			rawLocation.Timestamp = report.Time
 		} else {
-			s.CurrentLoc.Timestamp = time.Now()
+			rawLocation.Timestamp = time.Now()
 		}
 
-		s.LastFix = time.Now()
+		// Store raw location before filtering
+		s.LastRawReportedLocation = rawLocation
+
+		// Apply filter
+		s.CurrentLoc = s.Filter.FilterLocation(rawLocation)
+		// Ensure the timestamp from the raw report is preserved if the filter doesn't set it
+		if s.CurrentLoc.Timestamp.IsZero() {
+			s.CurrentLoc.Timestamp = rawLocation.Timestamp
+		}
+
+		s.LastFix = time.Now() // This should ideally be based on report.Time if available and reliable
 		s.HasValidFix = true
-		// s.Logger.Printf("Received valid GPS fix: latitude=%.6f longitude=%.6f mode=%d",
-		// 	s.CurrentLoc.Latitude, s.CurrentLoc.Longitude, report.Mode)
 	})
+
+	// Track gpsd connection state
+	s.GpsdConnected = true
 
 	s.Done = s.GpsdConn.Watch()
 
@@ -232,8 +314,21 @@ func (s *Service) connectToGPSD() error {
 }
 
 func (s *Service) Close() {
+	s.Enabled = false
+	s.State = "off"
 	if s.GpsdConn != nil {
 		s.GpsdConn.Close()
 		s.GpsdConn = nil
+	}
+	s.GpsdConnected = false
+}
+
+func (s *Service) GetGPSStatus() map[string]interface{} {
+	return map[string]interface{}{
+		"fix":       s.FixMode,
+		"quality":   s.Quality,
+		"active":    s.HasValidFix,
+		"connected": s.GpsdConnected,
+		"state":     s.State,
 	}
 }
